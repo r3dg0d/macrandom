@@ -1,7 +1,13 @@
 //! Human and JSON output helpers.
+//!
+//! JSON goes to stdout as one complete document; human text for mutating
+//! commands' previews and prompts goes to stderr.
 
 use serde::Serialize;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static JSON_PRINTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy)]
 pub struct OutputOpts {
@@ -18,8 +24,10 @@ impl OutputOpts {
 
     pub fn print_json<T: Serialize>(&self, value: &T) -> crate::error::Result<()> {
         if self.json {
-            serde_json::to_writer_pretty(io::stdout(), value)?;
-            println!();
+            let text = serde_json::to_string_pretty(value)?;
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "{text}");
+            JSON_PRINTED.store(true, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -49,6 +57,27 @@ impl OutputOpts {
     }
 }
 
+/// True once a JSON document has been written to stdout.
+pub fn json_printed() -> bool {
+    JSON_PRINTED.load(Ordering::SeqCst)
+}
+
 pub fn stderr_error(err: &dyn std::fmt::Display) {
     let _ = writeln!(io::stderr(), "error: {err}");
+}
+
+/// Complete JSON error document for `--json` when nothing else was printed.
+pub fn json_error(err: &crate::error::MacrandomError) {
+    let doc = serde_json::json!({
+        "schema_version": crate::engine::OUTPUT_SCHEMA_VERSION,
+        "kind": "error",
+        "error": {
+            "code": err.code(),
+            "exit_code": err.exit_code(),
+            "message": err.to_string(),
+        }
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&doc) {
+        println!("{text}");
+    }
 }

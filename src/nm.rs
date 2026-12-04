@@ -1,10 +1,12 @@
-//! NetworkManager integration via nmcli.
+//! NetworkManager data types and `nmcli` output parsing.
+//!
+//! The commands themselves run through [`crate::system::RealSystem`]; this
+//! module only knows the formats.
 
 use crate::error::{MacrandomError, Result};
-use crate::mac::MacAddress;
 use serde::{Deserialize, Serialize};
-use std::process::Command;
-use tracing::{debug, info, warn};
+use std::fmt;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -15,178 +17,206 @@ pub enum NetworkBackend {
     Both,
 }
 
-/// Detect which network management backends appear active.
-pub fn detect_backend() -> NetworkBackend {
-    let nm = is_nm_running();
-    let nd = is_networkd_running();
-    match (nm, nd) {
-        (true, true) => NetworkBackend::Both,
-        (true, false) => NetworkBackend::NetworkManager,
-        (false, true) => NetworkBackend::SystemdNetworkd,
-        (false, false) => NetworkBackend::Neither,
-    }
-}
-
-pub fn is_nm_running() -> bool {
-    // Prefer nmcli general status
-    if let Ok(output) = Command::new("nmcli")
-        .args(["-t", "-f", "RUNNING", "general"])
-        .output()
-    {
-        if output.status.success() {
-            let s = String::from_utf8_lossy(&output.stdout);
-            if s.trim().eq_ignore_ascii_case("running") {
-                return true;
-            }
+impl NetworkBackend {
+    pub fn from_flags(nm: bool, networkd: bool) -> Self {
+        match (nm, networkd) {
+            (true, true) => Self::Both,
+            (true, false) => Self::NetworkManager,
+            (false, true) => Self::SystemdNetworkd,
+            (false, false) => Self::Neither,
         }
     }
-    // Fallback: systemd unit
-    systemctl_is_active("NetworkManager")
 }
 
-pub fn is_networkd_running() -> bool {
-    systemctl_is_active("systemd-networkd")
+/// NetworkManager `*.cloned-mac-address` keyword policies macrandom manages.
+/// Explicit addresses are deliberately not offered here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacPolicy {
+    /// New random address on every activation.
+    Random,
+    /// Stable per-connection address derived from a host secret and the
+    /// connection's stable-id (a "stable private address").
+    Stable,
+    /// Keep whatever address the device has at activation.
+    Preserve,
+    /// Use the permanent hardware address.
+    Permanent,
 }
 
-fn systemctl_is_active(unit: &str) -> bool {
-    Command::new("systemctl")
-        .args(["is-active", "--quiet", unit])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-/// Connection UUID/name associated with a device, if any.
-pub fn nm_connection_for_device(device: &str) -> Option<String> {
-    let output = Command::new("nmcli")
-        .args(["-t", "-f", "GENERAL.CONNECTION", "device", "show", device])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&output.stdout);
-    for line in s.lines() {
-        if let Some(val) = line.strip_prefix("GENERAL.CONNECTION:").or_else(|| {
-            // -t mode may just print the value
-            if !line.contains(':') {
-                Some(line)
-            } else {
-                line.split_once(':').map(|(_, v)| v)
-            }
-        }) {
-            let v = val.trim();
-            if !v.is_empty() && v != "--" {
-                return Some(v.to_string());
-            }
+impl MacPolicy {
+    pub fn as_nm(&self) -> &'static str {
+        match self {
+            Self::Random => "random",
+            Self::Stable => "stable",
+            Self::Preserve => "preserve",
+            Self::Permanent => "permanent",
         }
     }
-    // Simpler parse: entire trimmed stdout
+}
+
+impl fmt::Display for MacPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_nm())
+    }
+}
+
+impl FromStr for MacPolicy {
+    type Err = MacrandomError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "random" => Ok(Self::Random),
+            "stable" => Ok(Self::Stable),
+            "preserve" => Ok(Self::Preserve),
+            "permanent" => Ok(Self::Permanent),
+            other => Err(MacrandomError::Config(format!(
+                "unknown policy '{other}' (expected random, stable, preserve, permanent)"
+            ))),
+        }
+    }
+}
+
+/// One row of `nmcli -t -f DEVICE,TYPE,STATE,CON-UUID,CONNECTION device status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NmDevice {
+    pub device: String,
+    pub device_type: String,
+    pub state: String,
+    pub connection_uuid: Option<String>,
+    pub connection_id: Option<String>,
+}
+
+impl NmDevice {
+    pub fn managed(&self) -> bool {
+        !self.state.starts_with("unmanaged")
+    }
+    pub fn connected(&self) -> bool {
+        self.state == "connected"
+    }
+}
+
+/// A connection profile's MAC-relevant settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NmConnection {
+    pub uuid: String,
+    pub id: String,
+    /// `802-11-wireless` or `802-3-ethernet` (others are unsupported).
+    pub conn_type: String,
+    /// Raw `cloned-mac-address` value; empty means "unset / NM default".
+    pub cloned_mac: String,
+}
+
+impl NmConnection {
+    pub fn setting_key(&self) -> Option<&'static str> {
+        setting_key_for_type(&self.conn_type)
+    }
+}
+
+pub fn setting_key_for_type(conn_type: &str) -> Option<&'static str> {
+    match conn_type {
+        "802-11-wireless" | "wifi" => Some("802-11-wireless.cloned-mac-address"),
+        "802-3-ethernet" | "ethernet" => Some("802-3-ethernet.cloned-mac-address"),
+        _ => None,
+    }
+}
+
+/// Split one line of nmcli terse output, honouring `\:` and `\\` escapes.
+pub fn split_terse(line: &str) -> Vec<String> {
+    let mut fields = vec![String::new()];
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(n) = chars.next() {
+                    fields.last_mut().unwrap().push(n);
+                }
+            }
+            ':' => fields.push(String::new()),
+            _ => fields.last_mut().unwrap().push(c),
+        }
+    }
+    fields
+}
+
+fn non_empty(s: &str) -> Option<String> {
     let t = s.trim();
-    if !t.is_empty() && t != "--" && !t.contains('\n') {
-        return Some(t.to_string());
-    }
-    None
+    (!t.is_empty() && t != "--").then(|| t.to_string())
 }
 
-/// Detect if device is wifi or ethernet via nmcli.
-pub fn nm_device_type(device: &str) -> Option<&'static str> {
-    let output = Command::new("nmcli")
-        .args(["-t", "-f", "GENERAL.TYPE", "device", "show", device])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&output.stdout).to_lowercase();
-    if s.contains("wifi") || s.contains("802-11-wireless") {
-        Some("wifi")
-    } else if s.contains("ethernet") || s.contains("802-3-ethernet") {
-        Some("ethernet")
-    } else {
-        None
+pub fn parse_device_status(out: &str) -> Vec<NmDevice> {
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| {
+            let f = split_terse(l);
+            if f.len() < 5 {
+                return None;
+            }
+            Some(NmDevice {
+                device: f[0].clone(),
+                device_type: f[1].clone(),
+                state: f[2].clone(),
+                connection_uuid: non_empty(&f[3]),
+                connection_id: non_empty(&f[4..].join(":")),
+            })
+        })
+        .collect()
+}
+
+/// Parse `nmcli -t -f NAME,UUID,TYPE connection show`.
+pub fn parse_connection_list(out: &str) -> Vec<(String, String, String)> {
+    out.lines()
+        .filter_map(|l| {
+            let f = split_terse(l);
+            (f.len() >= 3).then(|| (f[0].clone(), f[1].clone(), f[2].clone()))
+        })
+        .collect()
+}
+
+/// Expected effect of a policy on the device address, for verification.
+pub fn policy_expectation(policy: &str) -> PolicyExpectation {
+    match policy {
+        "permanent" => PolicyExpectation::EqualsPermanent,
+        "random" | "stable" | "stable-ssid" => PolicyExpectation::LocallyAdministered,
+        _ => PolicyExpectation::Unverifiable,
     }
 }
 
-/// Set cloned-mac-address on the NM connection for persistent randomization.
-pub fn nm_set_cloned_mac(device: &str, mac: &MacAddress, dry_run: bool) -> Result<bool> {
-    if !is_nm_running() {
-        debug!("NetworkManager not running; skip persistent clone");
-        return Ok(false);
-    }
-    let conn = match nm_connection_for_device(device) {
-        Some(c) => c,
-        None => {
-            warn!("no NM connection for device {device}; runtime-only change");
-            return Ok(false);
-        }
-    };
-    let dtype = nm_device_type(device).unwrap_or("ethernet");
-    let key = if dtype == "wifi" {
-        "wifi.cloned-mac-address"
-    } else {
-        "ethernet.cloned-mac-address"
-    };
-    let mac_s = mac.to_string_canonical();
-    let args = ["connection", "modify", &conn, key, &mac_s];
-    let cmdline = format!("nmcli {}", args.join(" "));
-    if dry_run {
-        info!("[dry-run] would run: {cmdline}");
-        return Ok(true);
-    }
-    debug!("running: {cmdline}");
-    let output =
-        Command::new("nmcli")
-            .args(args)
-            .output()
-            .map_err(|e| MacrandomError::CommandFailed {
-                cmd: cmdline.clone(),
-                source: e,
-            })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        warn!("nmcli modify failed: {stderr}");
-        return Ok(false);
-    }
-    info!("set NM {key}={mac_s} on connection '{conn}'");
-    Ok(true)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyExpectation {
+    EqualsPermanent,
+    LocallyAdministered,
+    Unverifiable,
 }
 
-/// Reset cloned MAC to permanent / default on NM connection.
-pub fn nm_clear_cloned_mac(device: &str, dry_run: bool) -> Result<bool> {
-    if !is_nm_running() {
-        return Ok(false);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terse_escapes() {
+        assert_eq!(split_terse(r"a\:b:c\\d:"), vec!["a:b", r"c\d", ""]);
     }
-    let conn = match nm_connection_for_device(device) {
-        Some(c) => c,
-        None => return Ok(false),
-    };
-    let dtype = nm_device_type(device).unwrap_or("ethernet");
-    let key = if dtype == "wifi" {
-        "wifi.cloned-mac-address"
-    } else {
-        "ethernet.cloned-mac-address"
-    };
-    // Empty / "permanent" restores hardware MAC in NM.
-    let args = ["connection", "modify", &conn, key, "permanent"];
-    let cmdline = format!("nmcli {}", args.join(" "));
-    if dry_run {
-        info!("[dry-run] would run: {cmdline}");
-        return Ok(true);
+
+    #[test]
+    fn device_status_rows() {
+        let out = "wlfake0:wifi:connected:11111111-2222-3333-4444-555555555555:Example\\: Net\n\
+                   enfake0:ethernet:unavailable::\nlo:loopback:unmanaged::\n";
+        let d = parse_device_status(out);
+        assert_eq!(d.len(), 3);
+        assert_eq!(d[0].connection_id.as_deref(), Some("Example: Net"));
+        assert!(d[0].connected());
+        assert_eq!(d[1].connection_uuid, None);
+        assert!(!d[2].managed());
     }
-    let output =
-        Command::new("nmcli")
-            .args(args)
-            .output()
-            .map_err(|e| MacrandomError::CommandFailed {
-                cmd: cmdline.clone(),
-                source: e,
-            })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        warn!("nmcli clear cloned-mac failed: {stderr}");
-        return Ok(false);
+
+    #[test]
+    fn policy_parse_and_keys() {
+        assert_eq!("Stable".parse::<MacPolicy>().unwrap(), MacPolicy::Stable);
+        assert!("02:00:00:00:00:01".parse::<MacPolicy>().is_err());
+        assert_eq!(
+            setting_key_for_type("802-11-wireless"),
+            Some("802-11-wireless.cloned-mac-address")
+        );
+        assert_eq!(setting_key_for_type("vpn"), None);
     }
-    info!("cleared NM cloned MAC on connection '{conn}'");
-    Ok(true)
 }

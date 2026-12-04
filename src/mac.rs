@@ -7,8 +7,21 @@ use std::fmt;
 use std::str::FromStr;
 
 /// A 6-byte IEEE 802 MAC address.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MacAddress([u8; 6]);
+
+impl Serialize for MacAddress {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string_canonical())
+    }
+}
+
+impl<'de> Deserialize<'de> for MacAddress {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        MacAddress::from_str(&s).map_err(serde::de::Error::custom)
+    }
+}
 
 impl MacAddress {
     pub fn new(bytes: [u8; 6]) -> Self {
