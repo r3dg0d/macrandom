@@ -1,0 +1,49 @@
+#!/bin/sh
+# Fake iproute2 for macrandom tests. State lives in $FAKE_NET_DIR; never
+# touches real interfaces. Unknown invocations fail loudly.
+D="${FAKE_NET_DIR:?FAKE_NET_DIR not set}"
+echo "ip $*" >> "$D/calls"
+emit() { # $1 = link name
+  L="$D/links/$1"
+  addr=$(cat "$L/address"); perm=$(cat "$L/perm" 2>/dev/null)
+  flags='"BROADCAST","MULTICAST"'; oper=DOWN
+  if [ -f "$L/up" ]; then flags="$flags,\"UP\",\"LOWER_UP\""; oper=UP; fi
+  extra=""
+  if [ -n "$perm" ] && [ "$perm" != "$addr" ]; then extra=",\"permaddr\":\"$perm\""; fi
+  [ -f "$L/kind" ] && extra="$extra,\"linkinfo\":{\"info_kind\":\"$(cat "$L/kind")\"}"
+  ltype=ether; [ "$1" = lo ] && ltype=loopback
+  printf '{"ifindex":%s,"ifname":"%s","flags":[%s],"operstate":"%s","link_type":"%s","address":"%s"%s}' \
+    "$(cat "$L/index")" "$1" "$flags" "$oper" "$ltype" "$addr" "$extra"
+}
+nm_state() { # device state
+  [ -d "$D/nm/devices/$1" ] && echo "$2" > "$D/nm/devices/$1/state"
+}
+if [ "$1 $2 $3 $4" = "-j -d link show" ]; then
+  if [ "$5" = dev ]; then
+    [ -d "$D/links/$6" ] || { echo "Device \"$6\" does not exist." >&2; exit 1; }
+    printf '['; emit "$6"; printf ']\n'; exit 0
+  fi
+  printf '['; first=1
+  for l in $(ls "$D/links"); do
+    [ $first = 1 ] || printf ','; first=0; emit "$l"
+  done
+  printf ']\n'; exit 0
+fi
+if [ "$1 $2 $3" = "link set dev" ]; then
+  L="$D/links/$4"
+  [ -d "$L" ] || { echo "Cannot find device \"$4\"" >&2; exit 1; }
+  [ -f "$D/eperm" ] && { echo "RTNETLINK answers: Operation not permitted" >&2; exit 2; }
+  case "$5" in
+    down) rm -f "$L/up"; nm_state "$4" disconnected; exit 0;;
+    up) touch "$L/up"; [ -f "$L/no_auto_reconnect" ] || nm_state "$4" connected; exit 0;;
+    address)
+      n=$(( $(cat "$L/sets" 2>/dev/null || echo 0) + 1 )); echo $n > "$L/sets"
+      if [ -f "$L/reject" ] || { [ -f "$L/reject_after_first" ] && [ $n -gt 1 ]; }; then
+        echo "RTNETLINK answers: Cannot assign requested address" >&2; exit 2
+      fi
+      [ -f "$L/ignore" ] && exit 0
+      echo "$6" > "$L/address"; exit 0;;
+  esac
+fi
+echo "fake ip: unsupported: $*" >&2
+exit 64

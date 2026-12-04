@@ -1,0 +1,45 @@
+#!/bin/sh
+# Fake nmcli for macrandom tests (state in $FAKE_NET_DIR/nm).
+D="${FAKE_NET_DIR:?FAKE_NET_DIR not set}"
+N="$D/nm"
+echo "nmcli $*" >> "$D/calls"
+esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/:/\\:/g'; }
+[ -f "$N/running" ] || { echo "Error: NetworkManager is not running." >&2; exit 8; }
+if [ "$1" = "--wait" ]; then shift 2; fi
+case "$*" in
+  "-t -f RUNNING general") echo running; exit 0;;
+  "-t -f DEVICE,TYPE,STATE,CON-UUID,CONNECTION device status")
+    for d in $(ls "$N/devices"); do
+      p="$N/devices/$d"; u=$(cat "$p/uuid" 2>/dev/null); id=""
+      [ -n "$u" ] && id=$(cat "$N/conns/$u/id")
+      printf '%s:%s:%s:%s:%s\n' "$d" "$(cat "$p/type")" "$(cat "$p/state")" "$u" "$(esc "$id")"
+    done; exit 0;;
+  "-t -f NAME,UUID,TYPE connection show")
+    for u in $(ls "$N/conns"); do
+      printf '%s:%s:%s\n' "$(esc "$(cat "$N/conns/$u/id")")" "$u" "$(cat "$N/conns/$u/type")"
+    done; exit 0;;
+esac
+if [ "$1" = "-g" ] && [ "$3 $4" = "connection show" ]; then
+  [ -d "$N/conns/$5" ] || { echo "Error: $5 - no such connection profile." >&2; exit 10; }
+  esc "$(cat "$N/conns/$5/cloned")"; echo; exit 0
+fi
+if [ "$1 $2" = "connection modify" ]; then
+  [ -d "$N/conns/$3" ] || { echo "Error: unknown connection '$3'." >&2; exit 10; }
+  [ -f "$N/modify_denied" ] && { echo "Error: Failed to modify connection: Insufficient privileges" >&2; exit 1; }
+  printf '%s' "$5" > "$N/conns/$3/cloned"; exit 0
+fi
+if [ "$1 $2" = "connection up" ]; then
+  [ -f "$N/up_fails" ] && { echo "Error: Connection activation failed: (7) Secrets were required" >&2; exit 4; }
+  for d in $(ls "$N/devices"); do
+    if [ "$(cat "$N/devices/$d/uuid" 2>/dev/null)" = "$3" ]; then
+      echo connected > "$N/devices/$d/state"
+      pol=$(cat "$N/conns/$3/cloned")
+      case "$pol" in
+        random|stable) echo "06:00:00:00:00:42" > "$D/links/$d/address";;
+        permanent) cat "$D/links/$d/perm" > "$D/links/$d/address";;
+      esac
+    fi
+  done; exit 0
+fi
+echo "fake nmcli: unsupported: $*" >&2
+exit 64

@@ -1,182 +1,112 @@
-//! CLI smoke tests — no root required.
+//! CLI smoke tests — no root, no real interfaces (fake binaries on PATH).
 
-use assert_cmd::Command;
-use predicates::prelude::*;
-use std::ops::{Deref, DerefMut};
-use std::path::Path;
-use tempfile::TempDir;
+mod common;
 
-struct TestCommand {
-    command: Command,
-    _paths: TempDir,
+use common::Env;
+
+fn ok(o: &std::process::Output) -> String {
+    assert!(
+        o.status.success(),
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
-impl Deref for TestCommand {
-    type Target = Command;
-    fn deref(&self) -> &Command {
-        &self.command
-    }
-}
-
-impl DerefMut for TestCommand {
-    fn deref_mut(&mut self) -> &mut Command {
-        &mut self.command
-    }
-}
-
-fn bin() -> TestCommand {
-    let paths = tempfile::tempdir().unwrap();
-    let mut command = Command::cargo_bin("macrandom").unwrap();
-    for (variable, directory) in [
-        ("XDG_CONFIG_HOME", "config"),
-        ("XDG_DATA_HOME", "data"),
-        ("XDG_CACHE_HOME", "cache"),
+#[test]
+fn help_and_version() {
+    let e = Env::new();
+    let h = ok(&e.run(&["--help"]));
+    for s in [
+        "list",
+        "randomize",
+        "restore",
+        "policy",
+        "profile",
+        "history",
+        "preview",
     ] {
-        command.env(variable, paths.path().join(directory));
+        assert!(h.contains(s), "missing {s}");
     }
-    TestCommand {
-        command,
-        _paths: paths,
-    }
-}
-
-#[test]
-fn help_works() {
-    bin()
-        .arg("--help")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("macrandom"))
-        .stdout(predicate::str::contains("list"))
-        .stdout(predicate::str::contains("randomize"));
-}
-
-#[test]
-fn version_works() {
-    bin()
-        .arg("--version")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("macrandom"));
-}
-
-#[test]
-fn list_help() {
-    bin()
-        .args(["list", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("List network interfaces"));
+    assert!(ok(&e.run(&["--version"])).contains("macrandom 0.2.0"));
 }
 
 #[test]
 fn list_runs_without_root() {
-    let mut command = bin();
-    let assertion = command.arg("list").assert();
-    if Path::new("/sys/class/net").is_dir() {
-        assertion.success();
-    } else {
-        // Nix sandboxes omit sysfs; verify the documented I/O failure instead.
-        assertion
-            .code(7)
-            .stderr(predicate::str::contains("/sys/class/net"));
-    }
+    let e = Env::new();
+    e.link(
+        "enfake0",
+        2,
+        "02:00:00:00:00:01",
+        Some("02:00:00:00:00:01"),
+        true,
+    );
+    let out = ok(&e.run(&["list"]));
+    assert!(out.contains("enfake0"));
+    assert!(!out.contains("lo "), "lo is skipped by default");
+    assert!(ok(&e.run(&["list", "--all"])).contains("lo"));
 }
 
 #[test]
-fn list_all_json() {
-    let mut command = bin();
-    let assertion = command.args(["--json", "list", "--all"]).assert();
-    if Path::new("/sys/class/net").is_dir() {
-        assertion
-            .success()
-            .stdout(predicate::str::contains("interfaces"));
-    } else {
-        assertion
-            .code(7)
-            .stderr(predicate::str::contains("/sys/class/net"));
-    }
-}
-
-#[test]
-fn status_runs() {
-    bin().arg("status").assert().success();
-}
-
-#[test]
-fn status_json() {
-    bin()
-        .args(["--json", "status"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("backend"))
-        .stdout(predicate::str::contains("paths"));
+fn missing_ip_is_dependency_error() {
+    let e = Env::new();
+    std::fs::remove_file(e.bin.join("ip")).unwrap();
+    let o = e
+        .cmd()
+        .env("PATH", &e.bin)
+        .args(["--json", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["kind"], "error");
+    assert_eq!(v["error"]["code"], "dependency_missing");
 }
 
 #[test]
 fn randomize_requires_iface_or_all() {
-    bin()
-        .arg("randomize")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("interface").or(predicate::str::contains("all")));
+    let e = Env::new();
+    let o = e.run(&["randomize"]);
+    assert_eq!(o.status.code(), Some(6));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--all"));
 }
 
 #[test]
-fn dry_run_randomize_lo_needs_force() {
-    let mut command = bin();
-    let assertion = command.args(["--dry-run", "randomize", "lo"]).assert();
-    if Path::new("/sys/class/net/lo").exists() {
-        assertion
-            .code(3)
-            .stderr(predicate::str::contains("default skip list"));
-    } else {
-        assertion
-            .code(2)
-            .stderr(predicate::str::contains("interface not found: lo"));
+fn randomize_lo_needs_force() {
+    let e = Env::new();
+    let o = e.run(&["--dry-run", "randomize", "lo"]);
+    assert_eq!(o.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("default skip list"));
+    let out = ok(&e.run(&["--dry-run", "randomize", "lo", "--force"]));
+    assert!(out.contains("[dry-run]"));
+    assert!(!e.calls().contains("link set"));
+}
+
+#[test]
+fn unknown_interface_exit_2() {
+    let e = Env::new();
+    assert_eq!(e.run(&["randomize", "nosuchfake9"]).status.code(), Some(2));
+}
+
+#[test]
+fn completions() {
+    let e = Env::new();
+    for sh in ["bash", "zsh", "fish"] {
+        assert!(ok(&e.run(&["completions", sh])).contains("macrandom"));
     }
-}
-
-#[test]
-fn dry_run_randomize_lo_force() {
-    let mut command = bin();
-    let assertion = command
-        .args(["--dry-run", "randomize", "lo", "--force"])
-        .assert();
-    if Path::new("/sys/class/net/lo").exists() {
-        assertion
-            .success()
-            .stdout(predicate::str::contains("[dry-run] lo:"));
-    } else {
-        assertion
-            .code(2)
-            .stderr(predicate::str::contains("interface not found: lo"));
-    }
-}
-
-#[test]
-fn completions_bash() {
-    bin()
-        .args(["completions", "bash"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("macrandom"));
-}
-
-#[test]
-fn completions_zsh() {
-    bin().args(["completions", "zsh"]).assert().success();
-}
-
-#[test]
-fn completions_fish() {
-    bin().args(["completions", "fish"]).assert().success();
 }
 
 #[test]
 fn global_flags_accepted() {
-    bin()
-        .args(["--verbose", "--quiet", "status"])
-        .assert()
-        .success();
+    let e = Env::new();
+    ok(&e.run(&["--verbose", "--quiet", "status"]));
+}
+
+#[test]
+fn bad_config_is_exit_6() {
+    let e = Env::new();
+    e.config(r#"{"schema_version": 99}"#);
+    assert_eq!(e.run(&["status"]).status.code(), Some(6));
 }

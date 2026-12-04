@@ -1,0 +1,4 @@
+#!/bin/sh
+D="${FAKE_NET_DIR:?FAKE_NET_DIR not set}"
+[ "$*" = "is-active --quiet systemd-networkd" ] && [ -f "$D/networkd" ] && exit 0
+exit 3

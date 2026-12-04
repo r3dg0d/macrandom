@@ -1,0 +1,4 @@
+#!/bin/sh
+D="${FAKE_NET_DIR:?FAKE_NET_DIR not set}"
+[ "$1" = "-P" ] && [ -f "$D/links/$2/perm" ] && { echo "Permanent address: $(cat "$D/links/$2/perm")"; exit 0; }
+echo "Cannot get permanent address: No such device" >&2; exit 1
