@@ -496,3 +496,50 @@ fn json_error_document_on_failure() {
     assert_eq!(v["kind"], "error");
     assert_eq!(v["error"]["code"], "no_saved_original");
 }
+
+#[test]
+fn networkd_detected_via_no_ask_password_systemctl() {
+    let e = eth_env();
+    e.flag("networkd");
+    let (code, v) = e.json(&["--json", "status"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["systemd_networkd"], true);
+    assert_eq!(v["backend"], "systemd_networkd");
+    assert!(v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["id"] == "mac.networkd.persistence"));
+}
+
+#[test]
+fn read_only_commands_make_no_changes_and_never_ask() {
+    let e = wifi_env();
+    for args in [
+        vec!["list", "--all"],
+        vec!["status"],
+        vec!["policy", "show"],
+        vec!["history"],
+        vec!["preview", "--all"],
+        vec![
+            "--dry-run",
+            "policy",
+            "set",
+            "random",
+            "--device",
+            "wlfake0",
+            "--reconnect",
+        ],
+        vec!["--dry-run", "restore", "--all"],
+    ] {
+        assert!(e.run(&args).status.success(), "{args:?}");
+    }
+    let calls = e.calls();
+    assert!(!calls.contains("link set"), "{calls}");
+    assert!(!calls.contains("connection modify"), "{calls}");
+    assert!(!calls.contains("connection up"), "{calls}");
+    assert!(
+        !calls.contains(" --ask") && !calls.contains(" -a "),
+        "{calls}"
+    );
+}

@@ -65,6 +65,14 @@ commands, and only when it changes something:
 | `nmcli connection modify <uuid> <setting> <value>` | polkit `org.freedesktop.NetworkManager.settings.modify.system` (or `.own`) | policy set/restore, `--persistent` |
 | `nmcli connection up <uuid>` | polkit `org.freedesktop.NetworkManager.network-control` | `--reconnect`, reconnect recovery |
 
+macrandom never runs `sudo`/`pkexec` itself, never passes `nmcli --ask`, and
+calls `systemctl` only as `systemctl --no-ask-password is-active …`. Read-only
+commands make no privileged or polkit-gated calls. For `policy set/restore`,
+`--persistent` and `--reconnect`, NetworkManager checks polkit; if your user is
+not already authorised, your desktop's polkit agent may ask for a password —
+these commands are only run when you request them (preview first with
+`--dry-run`).
+
 Everything else (`list`, `status`, `history`, `policy show`, `profile list`,
 `preview`, `--dry-run`) is read-only and unprivileged. Every plan lists the
 exact privileged and polkit commands it will run.

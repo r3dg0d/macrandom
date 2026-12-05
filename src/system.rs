@@ -137,7 +137,13 @@ impl NetOps for RealSystem {
 
     fn networkd_running(&self) -> bool {
         exec::run(
-            &argv(&["systemctl", "is-active", "--quiet", "systemd-networkd"]),
+            &argv(&[
+                "systemctl",
+                "--no-ask-password",
+                "is-active",
+                "--quiet",
+                "systemd-networkd",
+            ]),
             self.timeout,
         )
         .map(|o| o.success())
