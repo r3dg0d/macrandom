@@ -1,0 +1,5 @@
+#!/bin/sh
+D="${FAKE_NET_DIR:?FAKE_NET_DIR not set}"
+[ "$*" = "--no-ask-password is-active --quiet systemd-networkd" ] && [ -f "$D/networkd" ] && exit 0
+case "$*" in --no-ask-password*) exit 3;; esac
+echo "fake systemctl: --no-ask-password missing: $*" >&2; exit 64

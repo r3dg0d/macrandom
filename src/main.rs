@@ -2,41 +2,34 @@
 
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
-use macrandom::cli::{Cli, Commands};
-use macrandom::commands::RandomizeArgs;
-use macrandom::commands::{cmd_list, cmd_randomize, cmd_restore, cmd_status, cmd_vendor};
+use macrandom::cli::{Cli, Commands, ConnTarget, PolicyCmd, ProfileCmd, RandomizeOpts};
+use macrandom::commands::{self, Env, PolicyTarget, ProfileAddArgs, RandomizeArgs, RestoreArgs};
 use macrandom::config::{Config, Paths};
 use macrandom::error::MacrandomError;
-use macrandom::output::{stderr_error, OutputOpts};
+use macrandom::output::{json_error, json_printed, stderr_error, OutputOpts};
+use macrandom::system::RealSystem;
 use std::io;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-
-    init_logging(cli.verbose, cli.quiet, cli.json);
-
-    let running = Arc::new(AtomicBool::new(true));
-    let r = running.clone();
-    let _ = ctrlc::set_handler(move || {
-        r.store(false, Ordering::SeqCst);
-        eprintln!("\ninterrupted");
-        std::process::exit(130);
-    });
-
+    init_logging(cli.verbose, cli.quiet);
+    macrandom::signal::install();
+    let json = cli.json;
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            if json && !json_printed() {
+                json_error(&e);
+            }
             stderr_error(&e);
             ExitCode::from(e.exit_code() as u8)
         }
     }
 }
 
-fn init_logging(verbose: u8, quiet: bool, json: bool) {
+fn init_logging(verbose: u8, quiet: bool) {
     let level = if quiet {
         "error"
     } else {
@@ -48,101 +41,146 @@ fn init_logging(verbose: u8, quiet: bool, json: bool) {
         }
     };
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(format!("macrandom={level},info")));
-
-    let builder = tracing_subscriber::fmt()
+        .unwrap_or_else(|_| EnvFilter::new(format!("macrandom={level},warn")));
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(io::stderr)
-        .with_target(false);
+        .with_target(false)
+        .try_init();
+}
 
-    if json {
-        let _ = builder.json().try_init();
-    } else {
-        let _ = builder.try_init();
+fn randomize_args<'a>(o: &'a RandomizeOpts, cfg: &Config) -> RandomizeArgs<'a> {
+    RandomizeArgs {
+        iface: o.iface.as_deref(),
+        all: o.all,
+        mode: o.mode.map(Into::into).unwrap_or(cfg.mode),
+        force: o.force,
+        persistent: !o.no_persistent && (o.persistent || cfg.persistent_nm),
+    }
+}
+
+fn target(t: &ConnTarget) -> PolicyTarget<'_> {
+    match (&t.device, &t.connection) {
+        (Some(d), _) => PolicyTarget::Device(d),
+        (None, Some(c)) => PolicyTarget::Connection(c),
+        (None, None) => unreachable!("clap group requires one"),
     }
 }
 
 fn run(cli: Cli) -> Result<(), MacrandomError> {
-    let paths = if let Some(ref cfg_path) = cli.config {
-        let mut p = Paths::xdg()?;
-        p.config_file = cfg_path.clone();
-        p
-    } else {
-        Paths::xdg()?
-    };
+    if let Commands::Completions { shell } = cli.command {
+        let mut cmd = Cli::command();
+        let name = cmd.get_name().to_string();
+        generate(
+            clap_complete::Shell::from(shell),
+            &mut cmd,
+            name,
+            &mut io::stdout(),
+        );
+        return Ok(());
+    }
 
+    let mut paths = Paths::xdg()?;
+    if let Some(p) = &cli.config {
+        paths.config_file = p.clone();
+    }
     let cfg = Config::load(&paths.config_file)?;
-    let opts = OutputOpts {
-        json: cli.json,
-        quiet: cli.quiet,
+    let ops = RealSystem::new(cfg.command_timeout_secs, cfg.privilege_helper.clone());
+    let interrupted = macrandom::signal::interrupted;
+    let env = Env {
+        opts: OutputOpts {
+            json: cli.json,
+            quiet: cli.quiet,
+        },
+        paths: &paths,
+        cfg: &cfg,
+        ops: &ops,
+        dry_run: cli.dry_run,
+        yes: cli.yes,
+        interrupted: &interrupted,
     };
 
-    match cli.command {
-        Commands::List { all } => cmd_list(&opts, all, &cfg.extra_skip),
-        Commands::Status => cmd_status(&opts, &paths),
-        Commands::Randomize {
-            iface,
-            all,
-            mode,
-            force,
-            persistent,
-            no_persistent,
-        } => {
-            let use_persistent = if no_persistent {
-                false
-            } else {
-                persistent || cfg.persistent_nm
+    match &cli.command {
+        Commands::List { all } => commands::cmd_list(&env, *all),
+        Commands::Status { show_macs } => commands::cmd_status(&env, *show_macs),
+        Commands::Randomize(o) => commands::cmd_randomize(&env, randomize_args(o, &cfg)),
+        Commands::Preview(o) => {
+            let env = Env {
+                dry_run: true,
+                ..env
             };
-            cmd_randomize(
-                &opts,
-                &paths,
-                &cfg,
-                RandomizeArgs {
-                    iface: iface.as_deref(),
-                    all,
-                    mode: mode.into(),
-                    force,
-                    persistent: use_persistent,
-                    dry_run: cli.dry_run,
-                },
-            )
+            commands::cmd_randomize(&env, randomize_args(o, &cfg))
         }
         Commands::Restore {
             iface,
+            all,
             force,
+            permanent,
             no_clear_nm,
-        } => cmd_restore(
-            &opts,
-            &paths,
-            &cfg,
-            &iface,
-            force,
-            !no_clear_nm,
-            cli.dry_run,
+        } => commands::cmd_restore(
+            &env,
+            RestoreArgs {
+                iface: iface.as_deref(),
+                all: *all,
+                force: *force,
+                clear_nm: !no_clear_nm,
+                permanent: *permanent,
+            },
         ),
         Commands::Vendor {
             iface,
             force,
             persistent,
-        } => cmd_vendor(
-            &opts,
-            &paths,
-            &cfg,
-            &iface,
-            force,
-            persistent || cfg.persistent_nm,
-            cli.dry_run,
+        } => commands::cmd_randomize(
+            &env,
+            RandomizeArgs {
+                iface: Some(iface),
+                all: false,
+                mode: macrandom::RandomizeMode::VendorPreserving,
+                force: *force,
+                persistent: *persistent || cfg.persistent_nm,
+            },
         ),
-        Commands::Completions { shell } => {
-            let mut cmd = Cli::command();
-            let name = cmd.get_name().to_string();
-            generate(
-                clap_complete::Shell::from(shell),
-                &mut cmd,
-                name,
-                &mut io::stdout(),
-            );
-            Ok(())
+        Commands::Policy(PolicyCmd::Show { connection }) => {
+            commands::cmd_policy_show(&env, connection.as_deref())
         }
+        Commands::Policy(PolicyCmd::Set {
+            policy,
+            target: t,
+            reconnect,
+        }) => commands::cmd_policy_set(&env, target(t), (*policy).into(), *reconnect),
+        Commands::Policy(PolicyCmd::Restore {
+            target: t,
+            reconnect,
+        }) => commands::cmd_policy_restore(&env, target(t), *reconnect),
+        Commands::Profile(ProfileCmd::List) => commands::cmd_profile_list(&env),
+        Commands::Profile(ProfileCmd::Add {
+            name,
+            interface,
+            connection,
+            mode,
+            nm_policy,
+            trusted,
+            note,
+        }) => commands::cmd_profile_add(
+            &env,
+            ProfileAddArgs {
+                name,
+                interface: interface.as_deref(),
+                connection: connection.as_deref(),
+                mode: mode.map(Into::into),
+                nm_policy: nm_policy.map(Into::into),
+                trusted: *trusted,
+                note: note.as_deref(),
+            },
+        ),
+        Commands::Profile(ProfileCmd::Remove { name }) => commands::cmd_profile_remove(&env, name),
+        Commands::Profile(ProfileCmd::Apply {
+            name,
+            reconnect,
+            force,
+        }) => commands::cmd_profile_apply(&env, name, *reconnect, *force),
+        Commands::History { limit } => commands::cmd_history(&env, *limit),
+        Commands::Completions { .. } => unreachable!(),
     }
 }
