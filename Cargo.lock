@@ -442,6 +442,7 @@ dependencies = [
  "clap_complete",
  "ctrlc",
  "dirs",
+ "libc",
  "once_cell",
  "predicates",
  "rand",

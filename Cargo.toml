@@ -22,6 +22,7 @@ name = "macrandom"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.5"
 dirs = "5.0"
