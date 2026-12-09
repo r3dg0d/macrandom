@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.0] - Unreleased
 
+### Security
+- Update serde_json to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659) and serde to 1.0.230. Lockfile-only change.
+
 ### Breaking changes
 
 - `status --json` is now a `privsec.report/v1` envelope. The previous
